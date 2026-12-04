@@ -1,0 +1,50 @@
+#!/bin/sh
+# Pre-push hook of the AI SDLC kit. Enable once per clone:
+#   git config core.hooksPath .githooks
+# - refuses any push to main;
+# - refuses a push that changes .github/workflows/ unless ALLOW_WORKFLOW_CHANGE=1
+#   (a workflow can read secrets: changing one is a human's deliberate act;
+#   the loop never sets that variable);
+# - runs gitleaks on each pushed range, and refuses the push on a finding OR
+#   when gitleaks is missing: a check that cannot run must block, not pass;
+# - ADAPT: runs scripts/leak_check when it exists (your own real-data leak
+#   detector). It must exit non-zero when it cannot run either.
+
+root=$(git rev-parse --show-toplevel) || exit 1
+zero=0000000000000000000000000000000000000000
+
+command -v gitleaks >/dev/null 2>&1 || {
+  echo "pre-push: gitleaks is not installed (brew install gitleaks), push refused." >&2
+  exit 1
+}
+config=""
+[ -f "$root/.gitleaks.toml" ] && config="$root/.gitleaks.toml"
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  if [ "$remote_ref" = "refs/heads/main" ]; then
+    echo "pre-push: refusing to push to main. Open a PR from a ticket branch." >&2
+    exit 1
+  fi
+  [ "$local_sha" = "$zero" ] && continue  # branch deletion
+  if [ "$remote_sha" = "$zero" ]; then
+    base=$(git merge-base refs/remotes/origin/main "$local_sha" 2>/dev/null) || base=""
+    range="${base:+$base..}$local_sha"
+  else
+    range="$remote_sha..$local_sha"
+  fi
+  if git diff --name-only "$range" -- .github/workflows/ 2>/dev/null | grep -q . &&
+     [ "${ALLOW_WORKFLOW_CHANGE:-}" != "1" ]; then
+    echo "pre-push: this push changes .github/workflows/. Read the diff, then push with ALLOW_WORKFLOW_CHANGE=1." >&2
+    exit 1
+  fi
+  # --redact keeps every value masked: the output is safe to read.
+  if ! gitleaks git ${config:+--config="$config"} --redact --no-banner --log-opts="$range" >&2; then
+    echo "pre-push: gitleaks found a secret in the pushed range, push refused." >&2
+    exit 1
+  fi
+done
+
+if [ -x "$root/scripts/leak_check" ]; then
+  "$root/scripts/leak_check" || { echo "pre-push: leak check failed, push refused." >&2; exit 1; }
+fi
+exit 0

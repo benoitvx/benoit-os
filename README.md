@@ -8,6 +8,7 @@ This is the dotfiles I'd reach for if I had to set up a new Mac and be productiv
 
 ```
 benoit-os/
+├── ai-sdlc/             # AI SDLC: rules + loop kit (issue to reviewed PR via agents)
 ├── skills/              # Claude Code skills (auto-loaded by trigger)
 ├── agents/              # Claude Code sub-agents
 ├── commands/            # Slash commands
@@ -79,6 +80,7 @@ Grouped by use-case, see [`mcp/README.md`](mcp/README.md):
 
 - [`weekly-watch/`](weekly-watch/) — reusable **weekly tech-watch pipeline** (cron + RSS/Atom collector + GHA workflow + synthesis prompt). Extracted from a pipeline I run in production for the IAE department of DINUM.
 - [`templates/`](templates/) — drop-in `CLAUDE.md` / `INSTRUCTIONS.md` templates. Currently: `beta.gouv.md` for French government projects (DSFR, RGAA, ANSSI, French commit conventions).
+- [`ai-sdlc/`](ai-sdlc/) — **AI SDLC**: rules and a loop kit to take a GitHub issue to a reviewed, tested PR through specialised agents in Pi (plan, plan review, dev, review, security review, QA, CI fixes), with a human merge.
 - [`docs/karpathy-pattern.md`](docs/karpathy-pattern.md) — how I structure an **Obsidian vault** so an LLM can read, write, and stay coherent across hundreds of notes without drifting. The `vault-lint`, `wikifier` and `ficher` skills operationalize this pattern. Adapted from Andrej Karpathy's [LLM-friendly personal wiki](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f).
 
 ## Install

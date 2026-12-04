@@ -8,6 +8,7 @@ C'est les dotfiles que je voudrais si je devais setup un nouveau Mac et être pr
 
 ```
 benoit-os/
+├── ai-sdlc/             # AI SDLC : règles + kit de boucle (de l'issue à la PR relue, par agents)
 ├── skills/              # Skills Claude Code (auto-chargés par trigger)
 ├── agents/              # Sub-agents Claude Code
 ├── commands/            # Slash commands
@@ -71,6 +72,7 @@ Voir [`mcp/README.md`](mcp/README.md) pour le détail :
 
 - [`weekly-watch/`](weekly-watch/) — pipeline **veille technologique hebdo** réutilisable (cron + collecteur RSS/Atom + workflow GHA + prompt de synthèse). Extrait d'une pipeline que je fais tourner en prod pour le département IAE de la DINUM.
 - [`templates/`](templates/) — templates `CLAUDE.md` / `INSTRUCTIONS.md` prêts à copier. Actuellement : `beta.gouv.md` pour les projets gouv FR (DSFR, RGAA, ANSSI, conventions commits FR).
+- [`ai-sdlc/`](ai-sdlc/) — **AI SDLC** : règles et kit de boucle pour mener une issue GitHub jusqu'à une PR relue et testée, via des agents spécialisés dans Pi (plan, relecture du plan, dev, relecture, relecture sécurité, QA, correctifs CI), avec un merge humain.
 
 ## Install
 
