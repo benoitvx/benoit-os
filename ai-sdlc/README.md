@@ -57,7 +57,7 @@ A role runs on the Claude Code CLI (`claude -p`) when its model is written `clau
 
 - Needs `claude` on `PATH`, signed in with the subscription (`claude` once, then accept the workspace trust prompt). Pi is only needed if some role still uses it.
 - Isolation, like the Pi guard: project settings only (no user hooks, MCP servers or skills), no GitHub token, `git commit/push/merge/rebase/switch/checkout/branch`, `gh`, `ssh`, `scp`, `rsync` and secret files denied, `LOOP_GUARD_PATHS` denied for file tools. A safety net, not a boundary.
-- The subscription limits are shared with interactive use. Roles on `claude/` models never run in parallel. A usage limit ends the run at once with exit 4 and the reset time in the cause line; rerun the same command after the reset.
+- The subscription limits are shared with interactive use. Roles on `claude/` models never run in parallel. On a usage limit the loop waits for the reset time given in the message (plus a minute) and retries the same call; it says so in its output. A reset further than `LOOP_LIMIT_MAX_WAIT` seconds away (default 21600, 6 h; a weekly limit, say), a 4th limit in one call, or a message without a reset time waited `LOOP_LIMIT_DEFAULT_WAIT` seconds (default 1800) first. Past those, the run ends with exit 4 and the reset time in the cause line: rerun the same command after the reset.
 - Keep Opus for the roles where a mistake is expensive (plan, security review) and use Sonnet or Haiku elsewhere, to spare the 5 hour window.
 
 ### Adopt it

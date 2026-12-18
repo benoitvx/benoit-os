@@ -51,7 +51,13 @@ grep -q -- '--model haiku' "$tmp/flags" || fail "alias not passed as --model"
 grep -q -- '--setting-sources project' "$tmp/flags" || fail "user settings not excluded"
 grep -q 'Bash(gh:\*)' "$tmp/flags" || fail "gh not denied"
 fake claude-limit '{"type":"result","subtype":"success","is_error":true,"result":"5-hour limit reached, resets 9pm"}'
-res=$(run_claude claude-limit) && fail "usage limit did not stop the run" || true
+# A limit far from its reset (more than LOOP_LIMIT_MAX_WAIT) stops the run, no sleep.
+res=$(LOOP_LIMIT_MAX_WAIT=0 LOOP_SLEEP=false run_claude claude-limit) && fail "far reset did not stop the run" || true
 printf '%s' "$res" | grep -q 'DIE 4: .*usage limit: .*resets 9pm' || fail "usage limit message wrong: $res"
-printf '%s' "$res" | grep -q 'retry' && fail "usage limit was retried" || true
-echo "loop_test: 8 + 6 claude-runner cases ok"
+# Otherwise it waits (fake sleep) and retries: a fake that fails once, then succeeds.
+printf '#!/bin/sh\ncat > /dev/null\nif [ -f "%s/seen" ]; then printf %%s '"'"'{"subtype":"success","is_error":false,"result":"VERDICT: PASS","usage":{}}'"'"'; else touch "%s/seen"; printf %%s '"'"'{"subtype":"success","is_error":true,"result":"limit reached, resets 9pm"}'"'"'; fi\n' "$tmp" "$tmp" > "$tmp/claude-once"; chmod +x "$tmp/claude-once"
+printf '#!/bin/sh\necho "$1" > "%s/slept"\n' "$tmp" > "$tmp/fake-sleep"; chmod +x "$tmp/fake-sleep"
+res=$(LOOP_SLEEP="$tmp/fake-sleep" run_claude claude-once) || fail "run did not resume after the reset: $res"
+printf '%s' "$res" | grep -q '^VERDICT: PASS' || fail "no PASS after waiting for the reset"
+[ -s "$tmp/slept" ] || fail "the loop did not wait for the reset"
+echo "loop_test: 8 + 8 claude-runner cases ok"

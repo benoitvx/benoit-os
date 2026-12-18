@@ -194,7 +194,7 @@ PIFLAGS=(-p --no-session --no-mcp --no-skills --no-extensions -e "$ROOT/.pi/exte
 # .loop/<n>/ (gitignored).
 run_agent() {
   local invocation=$1 out=$2 role=$3 round=$4 model=$5
-  local attempt tries=2 fb="" used from pi_rc=1 usage="" json err cause="" n429=0
+  local attempt tries=2 fb="" used from pi_rc=1 usage="" json err cause="" n429=0 nlimit=0 secs
   local fb_var="FALLBACK_$(printf '%s' "$role" | tr '[:lower:]-' '[:upper:]_')"
   # Only valid variable names reach eval (role names are fixed by this script).
   printf '%s' "$fb_var" | grep -Eq '^[A-Z_][A-Z0-9_]*$' && eval "fb=\${$fb_var:-}"
@@ -242,8 +242,19 @@ run_agent() {
           cause=$(python3 -I "$ROOT/scripts/extract_claude.py" error < "$json" || echo "unreadable error")
           [ -n "$cause" ] || cause="empty reply"
           [ "$pi_rc" -ne 0 ] && cause="$cause (claude exit $pi_rc)"
-          # A subscription limit is not worth a retry: stop with the reset time.
+          # A subscription limit: wait for the reset, then retry the same call
+          # (it does not count as an attempt). A reset further away than
+          # LOOP_LIMIT_MAX_WAIT (default 6 h, e.g. a weekly limit) or a 4th
+          # limit in one call stops the run with exit 4 and the cause.
           case "$cause" in "rate limit:"*)
+            nlimit=$((nlimit + 1))
+            secs=$(python3 -I "$ROOT/scripts/extract_claude.py" wait < "$json" || echo -1)
+            [ "$secs" -ge 0 ] 2>/dev/null || secs=${LOOP_LIMIT_DEFAULT_WAIT:-1800}  # reset time unknown
+            if [ "$nlimit" -le 3 ] && [ "$secs" -le "${LOOP_LIMIT_MAX_WAIT:-21600}" ]; then
+              say "usage limit: $role round $round ($used), waiting $((secs + 60)) s for the reset"
+              ${LOOP_SLEEP:-sleep} $((secs + 60))
+              continue
+            fi
             printf 'cause: %s\n' "$cause" >> "$err"
             die 4 "infra error: $role round $round hit the Claude usage limit: ${cause#rate limit: } (trace in .loop/$N/)" ;;
           esac
