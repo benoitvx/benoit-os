@@ -40,6 +40,7 @@ issue #n ──> scripts/loop.sh n
 | `scripts/loop.sh` | The loop. Only it talks to GitHub and commits. `ADAPT` block at the top. |
 | `scripts/loop-models.env` | Model per role, optional fallback per role. To fill. |
 | `scripts/extract_pi_{text,error,usage}.py` | Read Pi's JSON stream: final message, failure cause, tokens summed over every turn. |
+| `scripts/render_prompt.py`, `scripts/extract_claude.py` | Claude runner: expand a `.pi/prompts/<role>.md` template (`$1`, `${2:-1}`), and read the JSON result of `claude -p` (final message, failure cause, tokens). |
 | `scripts/dependents.py` | Tickets that depend on the current one, from the pilot checklist. |
 | `.pi/prompts/*.md` | One prompt per role: plan, plan-review, dev (also fixes), review, review-security, QA. |
 | `.pi/extensions/guard.ts` | Refuses risky tool calls inside Pi. A safety net, not a boundary. |
@@ -49,6 +50,15 @@ issue #n ──> scripts/loop.sh n
 | `.github/ISSUE_TEMPLATE/ticket.md` | Ticket shape the loop expects: criteria, QA steps, `**Loop:**` line. |
 | `issues/{pilot,decisions,tests}.md` | Bodies of issues #1, #2 and #3. |
 | `AGENTS.snippet.md` | Rules to paste into the project's `AGENTS.md`. |
+
+### Run roles on a Claude subscription
+
+A role runs on the Claude Code CLI (`claude -p`) when its model is written `claude/<alias>`, for example `MODEL_PLAN=claude/opus`, `MODEL_DEV=claude/sonnet`, `MODEL_QA=claude/haiku` (an alias or a full model name `claude --model` accepts). Any other value stays on Pi. Both can be mixed in one run.
+
+- Needs `claude` on `PATH`, signed in with the subscription (`claude` once, then accept the workspace trust prompt). Pi is only needed if some role still uses it.
+- Isolation, like the Pi guard: project settings only (no user hooks, MCP servers or skills), no GitHub token, `git commit/push/merge/rebase/switch/checkout/branch`, `gh`, `ssh`, `scp`, `rsync` and secret files denied, `LOOP_GUARD_PATHS` denied for file tools. A safety net, not a boundary.
+- The subscription limits are shared with interactive use. Roles on `claude/` models never run in parallel. On a usage limit the loop waits for the reset time given in the message (plus a minute) and retries the same call; it says so in its output. A reset further than `LOOP_LIMIT_MAX_WAIT` seconds away (default 21600, 6 h; a weekly limit, say), a 4th limit in one call, or a message without a reset time waited `LOOP_LIMIT_DEFAULT_WAIT` seconds (default 1800) first. Past those, the run ends with exit 4 and the reset time in the cause line: rerun the same command after the reset.
+- Keep Opus for the roles where a mistake is expensive (plan, security review) and use Sonnet or Haiku elsewhere, to spare the 5 hour window.
 
 ### Adopt it
 

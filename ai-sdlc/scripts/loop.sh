@@ -62,7 +62,6 @@ gh() { command env -u GH_TOKEN gh "$@"; }
 body() { python3 -I -c 'import json,sys; sys.stdout.write(json.load(sys.stdin)["body"])'; }
 
 # ---------- preflight ----------
-command -v "$PI" >/dev/null || die 1 "pi is required"
 [ "$DRY" -eq 1 ] || command -v gh >/dev/null || die 1 "gh is required"
 # commit_work runs `git add -A`: the loop's own files must never be committed.
 git check-ignore -q .loop || die 1 ".loop/ must be listed in .gitignore"
@@ -151,6 +150,34 @@ fi
 [ "$DRY" -eq 1 ] && SLUG=dry-run
 BRANCH="$TYPE/$N-$(slug "$SLUG")"
 
+# ---------- one agent call: Pi, or the Claude Code CLI for `claude/<alias>` models ----------
+CLAUDE=${CLAUDE_BIN:-claude}
+# call_claude <invocation> <json-out> <err-out> <alias>: the role prompt is
+# rendered from .pi/prompts and sent on stdin. Same sanitised environment as
+# Pi. Settings come from the project only (no user hooks, MCP servers or
+# skills). Deny rules mirror guard.ts: a safety net, not a boundary.
+# LOOP_GUARD_PATHS (real data) is denied for every file tool.
+call_claude() {
+  local invocation=$1 json=$2 err=$3 alias=$4 deny p
+  deny=("Bash(git commit:*)" "Bash(git push:*)" "Bash(git merge:*)" "Bash(git rebase:*)"
+    "Bash(git switch:*)" "Bash(git checkout:*)" "Bash(git branch:*)" "Bash(gh:*)"
+    "Bash(ssh:*)" "Bash(scp:*)" "Bash(rsync:*)" "Bash(security:*)"
+    "Read(./.env*)" "Read(~/.ssh/**)" "Read(~/.pi/**)" "Read(~/.claude/**)" "Read(~/.zshenv)" "Read(~/.zshrc)")
+  local IFS=:
+  for p in ${LOOP_GUARD_PATHS:-}; do
+    [ -n "$p" ] && deny+=("Read($p/**)" "Edit($p/**)" "Write($p/**)")
+  done
+  IFS=$' \t\n'
+  python3 -I "$ROOT/scripts/render_prompt.py" "$invocation" | (
+    unset GH_TOKEN GITHUB_TOKEN SSH_AUTH_SOCK
+    export GH_CONFIG_DIR= GIT_SSH_COMMAND=false
+    exec "$CLAUDE" -p --model "$alias" --output-format json --no-session-persistence \
+      --setting-sources project --strict-mcp-config --disable-slash-commands \
+      --permission-mode dontAsk --tools "Read,Write,Edit,Grep,Glob,Bash" \
+      --allowedTools Read Write Edit Grep Glob Bash --disallowedTools "${deny[@]}"
+  ) > "$json" 2> "$err"
+}
+
 # ---------- one pi call ----------
 PIFLAGS=(-p --no-session --no-mcp --no-skills --no-extensions -e "$ROOT/.pi/extensions/guard.ts" --approve)
 [ -f "$HOME/.pi/agent/extensions/rtk.ts" ] && PIFLAGS+=(-e "$HOME/.pi/agent/extensions/rtk.ts")
@@ -167,7 +194,7 @@ PIFLAGS=(-p --no-session --no-mcp --no-skills --no-extensions -e "$ROOT/.pi/exte
 # .loop/<n>/ (gitignored).
 run_agent() {
   local invocation=$1 out=$2 role=$3 round=$4 model=$5
-  local attempt tries=2 fb="" used from pi_rc=1 usage="" json err cause="" n429=0
+  local attempt tries=2 fb="" used from pi_rc=1 usage="" json err cause="" n429=0 nlimit=0 secs
   local fb_var="FALLBACK_$(printf '%s' "$role" | tr '[:lower:]-' '[:upper:]_')"
   # Only valid variable names reach eval (role names are fixed by this script).
   printf '%s' "$fb_var" | grep -Eq '^[A-Z_][A-Z0-9_]*$' && eval "fb=\${$fb_var:-}"
@@ -182,21 +209,61 @@ run_agent() {
     err="$LOOP/.err-$role-r$round-a$attempt.log"
     while :; do
       set +e
-      (
-        unset GH_TOKEN GITHUB_TOKEN SSH_AUTH_SOCK
-        export GH_CONFIG_DIR= GIT_SSH_COMMAND=false
-        exec "$PI" "${PIFLAGS[@]}" --mode json --model "$used" "$invocation"
-      ) > "$json" 2> "$err"
-      pi_rc=$?
-      set -e
-      python3 -I "$ROOT/scripts/extract_pi_text.py" < "$json" > "$out" || : > "$out"
+      case "$used" in
+        claude/*)
+          command -v "$CLAUDE" >/dev/null || die 1 "claude is required for $used"
+          call_claude "$invocation" "$json" "$err" "${used#claude/}"
+          pi_rc=$?
+          set -e
+          python3 -I "$ROOT/scripts/extract_claude.py" text < "$json" > "$out" || : > "$out"
+          ;;
+        *)
+          command -v "$PI" >/dev/null || die 1 "pi is required for $used"
+          (
+            unset GH_TOKEN GITHUB_TOKEN SSH_AUTH_SOCK
+            export GH_CONFIG_DIR= GIT_SSH_COMMAND=false
+            exec "$PI" "${PIFLAGS[@]}" --mode json --model "$used" "$invocation"
+          ) > "$json" 2> "$err"
+          pi_rc=$?
+          set -e
+          python3 -I "$ROOT/scripts/extract_pi_text.py" < "$json" > "$out" || : > "$out"
+          ;;
+      esac
       if [ "$pi_rc" -eq 0 ] && [ -s "$out" ]; then
-        usage=$(python3 -I "$ROOT/scripts/extract_pi_usage.py" < "$json" || echo "0 0")
+        case "$used" in
+          claude/*) usage=$(python3 -I "$ROOT/scripts/extract_claude.py" usage < "$json" || echo "0 0") ;;
+          *) usage=$(python3 -I "$ROOT/scripts/extract_pi_usage.py" < "$json" || echo "0 0") ;;
+        esac
         rm -f "$json"
         break 2
       fi
-      cause=$(python3 -I "$ROOT/scripts/extract_pi_error.py" < "$json" || echo "unreadable error")
-      [ "$pi_rc" -ne 0 ] && cause="$cause (pi exit $pi_rc)"
+      case "$used" in
+        claude/*)
+          cause=$(python3 -I "$ROOT/scripts/extract_claude.py" error < "$json" || echo "unreadable error")
+          [ -n "$cause" ] || cause="empty reply"
+          [ "$pi_rc" -ne 0 ] && cause="$cause (claude exit $pi_rc)"
+          # A subscription limit: wait for the reset, then retry the same call
+          # (it does not count as an attempt). A reset further away than
+          # LOOP_LIMIT_MAX_WAIT (default 6 h, e.g. a weekly limit) or a 4th
+          # limit in one call stops the run with exit 4 and the cause.
+          case "$cause" in "rate limit:"*)
+            nlimit=$((nlimit + 1))
+            secs=$(python3 -I "$ROOT/scripts/extract_claude.py" wait < "$json" || echo -1)
+            [ "$secs" -ge 0 ] 2>/dev/null || secs=${LOOP_LIMIT_DEFAULT_WAIT:-1800}  # reset time unknown
+            if [ "$nlimit" -le 3 ] && [ "$secs" -le "${LOOP_LIMIT_MAX_WAIT:-21600}" ]; then
+              say "usage limit: $role round $round ($used), waiting $((secs + 60)) s for the reset"
+              ${LOOP_SLEEP:-sleep} $((secs + 60))
+              continue
+            fi
+            printf 'cause: %s\n' "$cause" >> "$err"
+            die 4 "infra error: $role round $round hit the Claude usage limit: ${cause#rate limit: } (trace in .loop/$N/)" ;;
+          esac
+          ;;
+        *)
+          cause=$(python3 -I "$ROOT/scripts/extract_pi_error.py" < "$json" || echo "unreadable error")
+          [ "$pi_rc" -ne 0 ] && cause="$cause (pi exit $pi_rc)"
+          ;;
+      esac
       if printf '%s' "$cause" | grep -qiE '429|quota'; then
         n429=$((n429 + 1))
         if [ "$n429" -lt 3 ]; then
@@ -325,9 +392,13 @@ for k in 1 2 3 4; do
   pids=()
   for r in $roles; do
     m=$MODEL_REVIEW; [ "$r" = review-security ] && m=$MODEL_REVIEW_SECURITY
-    run_agent "/$r $N $k" "$LOOP/$r-r$k.md" "$r" "$k" "$m" & pids+=($!)
+    # Claude roles share one subscription window: run them one after the other.
+    case "$m" in
+      claude/*) run_agent "/$r $N $k" "$LOOP/$r-r$k.md" "$r" "$k" "$m" ;;
+      *) run_agent "/$r $N $k" "$LOOP/$r-r$k.md" "$r" "$k" "$m" & pids+=($!) ;;
+    esac
   done
-  for p in "${pids[@]}"; do wait "$p" || exit 4; done
+  for p in ${pids[@]+"${pids[@]}"}; do wait "$p" || exit 4; done
   passed=1
   for r in $roles; do
     stop_if "$LOOP/$r-r$k.md"
