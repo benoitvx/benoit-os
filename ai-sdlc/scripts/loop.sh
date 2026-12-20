@@ -4,7 +4,7 @@
 # or the PR that adds this file). Lines marked ADAPT are yours.
 #
 #   plan <-> plan-review (3 rounds) -> dev -> review [+ security] <-> fix
-#   (4 passes) -> QA <-> fix (3 rounds) -> push, PR -> CI <-> fix (3 rounds)
+#   (n passes, `review rounds`, 1 to 4, default 4) -> QA <-> fix (3 rounds) -> push, PR -> CI <-> fix (3 rounds)
 #
 # Only this script talks to GitHub and commits. Agents run without GitHub
 # credentials, MCP servers or personal skills, behind .pi/extensions/guard.ts.
@@ -17,8 +17,8 @@
 # Resume: rerun the same command. A validated plan (plan.md + last
 # plan-review PASS) is kept, a ticket branch that already holds commits skips
 # dev, an open PR is reused and its body refreshed. Review, QA and CI start
-# again from round 1. An issue body changed since the last run redoes the
-# plan. To start over: delete .loop/<n>/ and the local branch.
+# again from round 1. An issue body changed since the last run, outside
+# its Loop line, redoes the plan. To start over: delete .loop/<n>/ and the local branch.
 #
 # Exit codes:
 #   0  PR green (or dry run finished)
@@ -27,6 +27,9 @@
 #   3  a gate ran out of rounds; the branch stays local (or the PR stays red)
 #   4  infrastructure error after run_agent's attempts; trace in .loop/<n>/
 #   64 usage
+# After the final state is written, exits 0, 2 and 3 also get a plain French
+# summary in .loop/<n>/synthese.md unless MODEL_SYNTHESE is empty. A failing
+# synthesis never changes the exit code.
 set -euo pipefail
 
 # The whole body lives in main(), called on the last line: bash reads the full
@@ -52,19 +55,110 @@ case "${2:-}" in "") ;; --dry-run) DRY=1 ;; *) usage ;; esac
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 LOOP="$ROOT/.loop/$N"
-mkdir -p "$LOOP"
 PI=${PI_BIN:-pi}
-say() { printf 'loop: %s\n' "$*" >&2; }
-die() { echo "loop: $2" >&2; exit "$1"; }
+journal() {  # journal <message>: appends "<UTC time> <message>" to .loop/<n>/loop.log; best effort, prints nothing
+  [ -d "$LOOP" ] || return 0
+  { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >> "$LOOP/loop.log"; } 2>/dev/null || true
+}
+journal_file() { local l; while IFS= read -r l; do journal "$l"; done < "$1"; }
+say() { printf 'loop: %s\n' "$*" >&2; journal "$*"; }
+
+# ---------- run state: .loop/<n>/state.json ----------
+# Holds the live step while the run progresses, then the final outcome
+# (docs/loop.md). Written by the main shell only: a die inside a background subshell must not touch it.
+write_state() {  # write_state <state> <exit_code|empty>
+  local tmpf
+  tmpf=$(mktemp "$LOOP/.state.json.XXXXXX") || { echo "loop: state not written" >&2; return 1; }
+  if python3 -I -c '
+import json, sys, datetime
+a = sys.argv[1:]
+d = {"schema": 1, "issue": int(a[0]), "step": a[1], "pass": int(a[2]) if a[2] else None,
+     "pass_max": int(a[8]) if a[8] else None, "params": json.loads(a[9]) if a[9] else None,
+     "state": a[3], "exit_code": int(a[4]) if a[4] else None, "message": a[5],
+     "dry_run": a[6] == "1", "started_at": a[7], "synthesis": a[10] or None,
+     "updated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"}
+json.dump(d, sys.stdout)
+sys.stdout.write("\n")
+' "$N" "${STEP:-preflight}" "${LOOP_PASS:-}" "$1" "$2" "${LOOP_MSG:-}" "$DRY" "${LOOP_STARTED_AT:-}" "${LOOP_PASS_MAX:-}" "${LOOP_PARAMS:-}" "${LOOP_SYNTH:-}" > "$tmpf" 2>/dev/null \
+     && mv "$tmpf" "$LOOP/state.json"; then
+    return 0
+  fi
+  rm -f "$tmpf"
+  echo "loop: state not written" >&2
+  return 1
+}
+set_step() {  # set_step <step> <pass|empty> [pass_max]: a transition, written only when something changed
+  local pm="${3:-}"
+  [ "${STEP:-}" = "$1" ] && [ "${LOOP_PASS:-}" = "$2" ] && [ "${LOOP_PASS_MAX:-}" = "$pm" ] && return 0
+  STEP=$1 LOOP_PASS=$2 LOOP_PASS_MAX=$pm
+  write_state running "" || true
+}
+exit_state() {  # exit_state <rc>
+  case "$1" in 0) echo success ;; 1|64) echo not_started ;; 2) echo stopped ;; *) echo failed ;; esac
+}
+synthesis_wanted() {  # synthesis_wanted <rc> <model>: 0 when a synthesis should run (exits 0, 2, 3 and a model)
+  [ -n "$2" ] || return 1
+  case "$1" in 0|2|3) return 0 ;; esac
+  return 1
+}
+synthesize() {  # a failing synthesis never changes the run's exit code: run_agent runs in a subshell
+  say "synthesis ($MODEL_SYNTHESE)"
+  ( run_agent "/synthese $N" "$LOOP/synthese.md" synthese 0 "$MODEL_SYNTHESE" ) && [ -s "$LOOP/synthese.md" ]
+}
+finish() {
+  local rc=$? st
+  set +e
+  [ "$BASH_SUBSHELL" -eq 0 ] || exit "$rc"
+  st=$(exit_state "$rc")
+  if synthesis_wanted "$rc" "${MODEL_SYNTHESE:-}"; then LOOP_SYNTH=running; else LOOP_SYNTH=skipped; fi
+  write_state "$st" "$rc" || true
+  if [ "$LOOP_SYNTH" = running ]; then
+    trap 'LOOP_SYNTH=failed; write_state "$st" "$rc" || true; exit "$rc"' HUP INT TERM
+    if synthesize; then LOOP_SYNTH=done; else LOOP_SYNTH=failed; fi
+    write_state "$st" "$rc" || true
+  fi
+  exit "$rc"
+}
+on_signal() {  # on_signal <signal number>
+  [ "$BASH_SUBSHELL" -eq 0 ] || exit $((128 + $1))
+  set +e
+  local rc=$((128 + $1))
+  LOOP_MSG="interrupted by signal $1"
+  LOOP_SYNTH=skipped
+  write_state interrupted "$rc" || true
+  trap - EXIT
+  exit "$rc"
+}
+install_traps() {
+  trap finish EXIT
+  trap 'on_signal 1' HUP
+  trap 'on_signal 2' INT
+  trap 'on_signal 15' TERM
+}
+LOOP_MSG=
+LOOP_SYNTH=
+die() { LOOP_MSG=$2; echo "loop: $2" >&2; journal "$2"; exit "$1"; }
 # gh without GH_TOKEN: an env token may belong to another account and would
 # mask the keyring credentials of `gh auth login`.
 gh() { command env -u GH_TOKEN gh "$@"; }
 body() { python3 -I -c 'import json,sys; sys.stdout.write(json.load(sys.stdin)["body"])'; }
 
 # ---------- preflight ----------
+# The trailing slash matters: before mkdir, `.loop` alone is not ignored.
+git check-ignore -q .loop/ || die 1 ".loop/ must be listed in .gitignore"
+mkdir -p "$LOOP"
+rm -f "$LOOP/synthese.md"
+[ -n "${LOOP_REEXEC:-}" ] || journal "--- run started ---"
+LOOP_STARTED_AT=${LOOP_STARTED_AT:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}
+export LOOP_STARTED_AT
+STEP=preflight
+LOOP_PASS=
+LOOP_PASS_MAX=
+LOOP_PARAMS=
+write_state running "" || true
+install_traps
 [ "$DRY" -eq 1 ] || command -v gh >/dev/null || die 1 "gh is required"
 # commit_work runs `git add -A`: the loop's own files must never be committed.
-git check-ignore -q .loop || die 1 ".loop/ must be listed in .gitignore"
 git status --porcelain | grep -q . && die 1 "the tree is not clean, stop"
 git fetch origin >/dev/null || die 1 "git fetch origin failed"
 # Never switch to main: each track runs in its own worktree
@@ -86,12 +180,16 @@ setup_toolchain
 fetch_issue() {  # fetch_issue <number|empty> <file>
   if [ -z "$1" ]; then printf 'None.\n' > "$2"; else gh issue view "$1" --json body | body > "$2"; fi
 }
+issue_changed() {  # issue_changed <old> <new>: 0 when the bodies differ outside the first **Loop:** line
+  [ -r "$1" ] && [ -r "$2" ] || return 0
+  ! cmp -s <(awk '!d && /\*\*Loop:\*\*/ {d=1; next} 1' "$1") <(awk '!d && /\*\*Loop:\*\*/ {d=1; next} 1' "$2")
+}
 if [ "$DRY" -eq 0 ]; then
   json=$(gh issue view "$N" --json title,body) || die 1 "cannot read issue #$N"
   TITLE=$(printf '%s' "$json" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["title"])')
   printf '%s' "$json" | body > "$LOOP/issue.new"
   # Issue body changed since the last run: a validated plan no longer holds.
-  if [ -f "$LOOP/issue.md" ] && ! cmp -s "$LOOP/issue.md" "$LOOP/issue.new"; then
+  if [ -f "$LOOP/issue.md" ] && issue_changed "$LOOP/issue.md" "$LOOP/issue.new"; then
     rm -f "$LOOP/plan.md" "$LOOP"/plan-review-r*.md
     say "issue changed since the last run, the plan is redone"
   fi
@@ -124,20 +222,91 @@ fi
 for v in MODEL_PLAN MODEL_PLAN_REVIEW MODEL_DEV MODEL_REVIEW MODEL_REVIEW_SECURITY MODEL_QA; do
   eval "[ -n \"\${$v:-}\" ]" || die 1 "set $v in scripts/loop-models.env"
 done
-# `**Loop:**` line of the issue: `dev <alias>` and `security review: yes|no`
-# (default yes: skipping the security review is an explicit choice).
-loop_line=$(sed -n -E 's/^.*\*\*Loop:\*\*[[:space:]]*//p' "$LOOP/issue.md" | head -1)
-dev_alias=$(printf '%s' "$loop_line" | sed -n -E 's/(^|[^[:alnum:]_])dev[[:space:]]+`?([a-z][a-z0-9-]*)`?.*/\2/p')
-sec_choice=$(printf '%s' "$loop_line" | sed -n -E 's/.*[Ss]ecurity[[:space:]]+review[[:space:]]*:?[[:space:]]*`?([a-zA-Z]+)`?.*/\1/p')
-SECURITY=1
-case "$sec_choice" in no|No|NO) SECURITY=0 ;; esac
+# `**Loop:**` line of the issue: `dev <alias>`, `review <alias>`, `review rounds <n>`
+# and `security review: yes|no`, in any order, all optional (docs/loop.md).
+# Sets LOOP_DEV (empty = default model), LOOP_SECURITY (1|0, default 1: skipping
+# the security review is an explicit choice), LOOP_REVIEW (empty = MODEL_REVIEW)
+# and LOOP_ROUNDS (review passes, 1 to 4, default 4). Bash 3.2 safe: no arrays, no ${x,,}.
+parse_loop_line() {
+  LOOP_DEV=""; LOOP_SECURITY=1; LOOP_REVIEW=""; LOOP_ROUNDS=4
+  local line item key val tok
+  line=$(sed -n -E 's/^.*\*\*Loop:\*\*//p' "$1" | head -1 | sed -E 's/<!--.*$//' | tr -d '`*' | tr '[:upper:]' '[:lower:]' \
+    | sed -E 's/[[:space:]]+/ /g; s/ *: */: /g; s/ *, */,/g; s/^ //; s/ $//')
+  while IFS= read -r item; do
+    case "$item" in
+      "") ;;
+      "security review"*)
+        val=${item#security review}; val=${val#:}; val=${val# }; val=${val%% *}
+        if [ "$val" = no ]; then LOOP_SECURITY=0; fi ;;
+      "review rounds"*)
+        val=${item#review rounds}; val=${val#:}; val=${val# }
+        case "$val" in
+          1|2|3|4) LOOP_ROUNDS=$val ;;
+          *) die 1 "invalid review rounds in the Loop line: allowed 1 to 4" ;;
+        esac ;;
+      review|"review default") LOOP_REVIEW="" ;;
+      "review "*)
+        tok=${item#review }; tok=${tok%% *}
+        case "$tok" in
+          [!abcdefghijklmnopqrstuvwxyz]*|*[!abcdefghijklmnopqrstuvwxyz0123456789-]*) die 1 "invalid review alias in the Loop line: only a-z, 0-9 and - are allowed" ;;
+        esac
+        [ "$tok" = default ] && tok=""
+        LOOP_REVIEW=$tok ;;
+      dev|"dev default") LOOP_DEV="" ;;
+      "dev "*)
+        tok=${item#dev }; tok=${tok%% *}
+        case "$tok" in
+          [!abcdefghijklmnopqrstuvwxyz]*|*[!abcdefghijklmnopqrstuvwxyz0123456789-]*) die 1 "invalid dev alias in the Loop line: only a-z, 0-9 and - are allowed" ;;
+        esac
+        [ "$tok" = default ] && tok=""
+        LOOP_DEV=$tok ;;
+      *)
+        key=$(printf '%s' "${item%% *}" | tr -cd 'a-z0-9-' | cut -c1-30)
+        say "Loop line: unknown key ignored: $key" ;;
+    esac
+  done < <(printf '%s\n' "$line" | tr ',' '\n')
+}
+# resolve_model <alias> <dev|review>: prints the Pi model id. MODEL_<ROLE>_<ALIAS>
+# from the environment first, then scripts/loop-models.json. Returns 1 when the
+# alias is unknown, invalid, or the table is invalid (fail closed).
+resolve_model() {
+  local alias=$1 role=${2:-} var val=""
+  case "$role" in dev|review) ;; *) return 1 ;; esac
+  case "$alias" in
+    ""|default|[!abcdefghijklmnopqrstuvwxyz]*|*[!abcdefghijklmnopqrstuvwxyz0123456789-]*) return 1 ;;
+  esac
+  var="MODEL_$(printf '%s' "$role" | tr '[:lower:]' '[:upper:]')_$(printf '%s' "$alias" | tr '[:lower:]-' '[:upper:]_')"
+  eval "val=\${$var:-}"  # role and alias are checked above
+  if [ -n "$val" ]; then printf '%s\n' "$val"; return 0; fi
+  if [ -f "$ROOT/scripts/loop-models.json" ]; then
+    python3 -I "$ROOT/scripts/loop_models.py" pi "$ROOT/scripts/loop-models.json" "$alias" 2>/dev/null && return 0
+  fi
+  return 1
+}
+parse_loop_line "$LOOP/issue.md"
+SECURITY=$LOOP_SECURITY
 MODEL_DEV_USE=$MODEL_DEV
-if [ -n "$dev_alias" ] && [ "$dev_alias" != default ]; then
-  var="MODEL_DEV_$(printf '%s' "$dev_alias" | tr '[:lower:]-' '[:upper:]_')"
-  eval "MODEL_DEV_USE=\${$var:-}"  # alias is [a-z0-9-] only (sed above)
-  [ -n "$MODEL_DEV_USE" ] || die 1 "unknown dev alias in the issue: $dev_alias (define $var in loop-models.env)"
+if [ -n "$LOOP_DEV" ]; then
+  case "$LOOP_DEV" in
+    [!abcdefghijklmnopqrstuvwxyz]*|*[!abcdefghijklmnopqrstuvwxyz0123456789-]*) die 1 "invalid dev alias in the Loop line: only a-z, 0-9 and - are allowed" ;;
+  esac
+  MODEL_DEV_USE=$(resolve_model "$LOOP_DEV" dev) || die 1 "unknown dev alias in the issue: $LOOP_DEV (define MODEL_DEV_<ALIAS> in loop-models.env or add it to loop-models.json)"
 fi
 MODEL_FIX_USE="${MODEL_FIX:-$MODEL_DEV_USE}"
+MODEL_REVIEW_USE=$MODEL_REVIEW
+if [ -n "$LOOP_REVIEW" ]; then
+  case "$LOOP_REVIEW" in
+    [!abcdefghijklmnopqrstuvwxyz]*|*[!abcdefghijklmnopqrstuvwxyz0123456789-]*) die 1 "invalid review alias in the Loop line: only a-z, 0-9 and - are allowed" ;;
+  esac
+  MODEL_REVIEW_USE=$(resolve_model "$LOOP_REVIEW" review) || die 1 "unknown review alias in the issue: $LOOP_REVIEW (define MODEL_REVIEW_<ALIAS> in loop-models.env or add it to loop-models.json)"
+fi
+REVIEW_PASSES=$LOOP_ROUNDS
+LOOP_PARAMS=$(python3 -I -c '
+import json, sys
+a = sys.argv[1:]
+print(json.dumps({"dev": a[0], "review": a[1], "review_rounds": int(a[2]), "security": a[3] == "1"}))
+' "$MODEL_DEV_USE" "$MODEL_REVIEW_USE" "$REVIEW_PASSES" "$SECURITY") || die 1 "params not built"
+write_state running "" || true
 
 # Branch <type>/<n>-<slug> from a Conventional Commits title; `feat` otherwise.
 slug() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]\{1,\}/-/g; s/^-//; s/-$//'; }
@@ -293,7 +462,7 @@ verdict() {
   sed -E 's/^[[:space:]`*_]+//; s/[[:space:]`*_]+$//' "$1" |
     awk '/^(VERDICT: PASS|VERDICT: FAIL|STOP:)/ { print; exit }'
 }
-stop_if() { local v; v=$(verdict "$1"); case "$v" in STOP:*) printf '%s\n' "$v"; exit 2 ;; esac; }
+stop_if() { local v; v=$(verdict "$1"); case "$v" in STOP:*) printf '%s\n' "$v"; LOOP_MSG="$v"; exit 2 ;; esac; }
 
 # plan_validated <dir>: 0 when plan.md is not empty and the highest-round
 # plan-review says `VERDICT: PASS`, else 1. Sets PLAN_REVIEW_V and
@@ -345,10 +514,12 @@ commit_work() {
 PLAN_REVIEW_ROUND=0 PLAN_REVIEW_V=
 if plan_validated "$LOOP"; then
   say "resume: plan already validated (round $PLAN_REVIEW_ROUND)"
+  set_step plan "$PLAN_REVIEW_ROUND"
   touch "$LOOP/usage.jsonl"
 else
   rm -f "$LOOP/usage.jsonl" "$LOOP"/plan-review-r*.md
   say "plan ($MODEL_PLAN)"
+  set_step plan 1
   run_agent "/plan $N" "$LOOP/plan.md" plan 0 "$MODEL_PLAN"
   stop_if "$LOOP/plan.md"
   [ "$(verdict "$LOOP/plan.md")" = "VERDICT: PASS" ] || die 3 "the plan gave neither VERDICT nor STOP"
@@ -360,6 +531,7 @@ else
     [ "$PLAN_REVIEW_V" = "VERDICT: PASS" ] && break
     [ "$p" -eq 3 ] && die 3 "plan still refused after 3 rounds"
     say "plan-review round $p: FAIL, revising the plan"
+    set_step plan $((p + 1))
     run_agent "/plan $N $LOOP/plan-review-r$p.md" "$LOOP/plan.md" plan "$p" "$MODEL_PLAN"
     stop_if "$LOOP/plan.md"
     [ "$(verdict "$LOOP/plan.md")" = "VERDICT: PASS" ] || die 3 "the plan gave neither VERDICT nor STOP"
@@ -372,40 +544,44 @@ fi
 if [ "$(git rev-list --count "$BASE..$BRANCH" 2>/dev/null || echo 0)" -gt 0 ]; then
   git switch -q "$BRANCH"
   say "resume: dev already committed, going to review"
+  set_step code ""
 else
   git switch -q -c "$BRANCH" "$BASE" 2>/dev/null || git switch -q "$BRANCH"
+  set_step code ""
   say "dev ($MODEL_DEV_USE) on $BRANCH"
   run_agent "/dev $N" "$LOOP/dev.md" dev 0 "$MODEL_DEV_USE"
   stop_if "$LOOP/dev.md"
   commit_work "$TITLE"
 fi
 
-# ---------- review [+ review-security] <-> fix: 4 passes, 3 fix rounds ----------
+# ---------- review [+ review-security] <-> fix: n passes (1 to 4), n-1 fix rounds ----------
 roles="review"; [ "$SECURITY" -eq 1 ] && roles="review review-security"
 # Verdicts of an earlier run must not leak into this one.
 rm -f "$LOOP"/review*-r*.md "$LOOP"/fix-r*.md "$LOOP"/fix-input-r*.md
 rounds=0
-for k in 1 2 3 4; do
+for k in $(seq 1 "$REVIEW_PASSES"); do
   rounds=$k
+  set_step review "$k" "$REVIEW_PASSES"
   refresh_diff
-  say "review round $k"
+  if [ "$SECURITY" -eq 1 ]; then say "review round $k (review $MODEL_REVIEW_USE, security $MODEL_REVIEW_SECURITY)"
+  else say "review round $k (review $MODEL_REVIEW_USE)"; fi
   pids=()
   for r in $roles; do
-    m=$MODEL_REVIEW; [ "$r" = review-security ] && m=$MODEL_REVIEW_SECURITY
+    m=$MODEL_REVIEW_USE; [ "$r" = review-security ] && m=$MODEL_REVIEW_SECURITY
     # Claude roles share one subscription window: run them one after the other.
     case "$m" in
       claude/*) run_agent "/$r $N $k" "$LOOP/$r-r$k.md" "$r" "$k" "$m" ;;
       *) run_agent "/$r $N $k" "$LOOP/$r-r$k.md" "$r" "$k" "$m" & pids+=($!) ;;
     esac
   done
-  for p in ${pids[@]+"${pids[@]}"}; do wait "$p" || exit 4; done
+  for p in ${pids[@]+"${pids[@]}"}; do wait "$p" || die 4 "infra error: a review role failed (trace in .loop/$N/)"; done
   passed=1
   for r in $roles; do
     stop_if "$LOOP/$r-r$k.md"
     [ "$(verdict "$LOOP/$r-r$k.md")" = "VERDICT: PASS" ] || passed=0
   done
   if [ "$passed" -eq 1 ]; then say "review round $k: PASS"; break; fi
-  [ "$k" -eq 4 ] && die 3 "still failing after 4 review passes"
+  [ "$k" -eq "$REVIEW_PASSES" ] && die 3 "still failing after $REVIEW_PASSES review passes"
   say "review round $k: at least one FAIL"
   cat $(for r in $roles; do printf '%s ' "$LOOP/$r-r$k.md"; done) > "$LOOP/fix-input-r$k.md"
   say "fix round $k ($MODEL_FIX_USE)"
@@ -416,6 +592,7 @@ done
 
 # ---------- QA <-> fix: 3 rounds ----------
 for q in 0 1 2 3; do
+  set_step tests $((q + 1))
   refresh_diff
   say "QA round $q ($MODEL_QA)"
   run_agent "/qa $N" "$LOOP/qa.md" qa "$q" "$MODEL_QA"
@@ -489,12 +666,15 @@ PY
 } > "$LOOP/pr-body.md"
 
 if [ "$DRY" -eq 1 ]; then
+  set_step done ""
   say "dry run: no push, no PR; body in .loop/$N/pr-body.md"
   cat "$LOOP/usage-summary.txt"
+  journal_file "$LOOP/usage-summary.txt"
   return 0
 fi
 
 # ---------- push, PR ----------
+set_step pr ""
 say "push $BRANCH"
 git push -q -u origin "$BRANCH" || die 1 "push refused by origin"
 # Resume: an open PR for the branch is reused and its body refreshed (a
@@ -521,6 +701,7 @@ failed_runs() {
 }
 ci_round=0 reran=0 nok=0
 while :; do
+  set_step ci $((ci_round + 1))
   if [ "$(gh pr view "$PR_NUMBER" --json mergeStateStatus -q .mergeStateStatus 2>/dev/null)" = BEHIND ]; then
     say "PR behind the base, updating the branch"
     gh pr update-branch "$PR_NUMBER" >/dev/null || true
@@ -564,8 +745,10 @@ while :; do
 done
 
 # The tree stays on the ticket branch: the worktree belongs to this track.
+set_step done ""
 say "finished"
 cat "$LOOP/usage-summary.txt"
+journal_file "$LOOP/usage-summary.txt"
 return 0
 }
 main "$@"; exit $?

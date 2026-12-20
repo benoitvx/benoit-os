@@ -1,0 +1,33 @@
+{
+ "_comment": "Model table shared by scripts/loop.sh and any dashboard. ADAPT: replace the example entries with your models; add a model here AND (for an environment alias) in loop-models.env, and keep defaults.dev and defaults.review equal to MODEL_DEV and MODEL_REVIEW; tests/loop_models_test.sh checks both. No URL, no key.",
+ "defaults": {
+  "dev": "balanced",
+  "review": "balanced"
+ },
+ "models": [
+  {
+   "alias": "balanced",
+   "provider": "Example",
+   "name": "Balanced",
+   "version": "1",
+   "pi": "example/balanced",
+   "example": true
+  },
+  {
+   "alias": "strong",
+   "provider": "Example",
+   "name": "Strong",
+   "version": "1",
+   "pi": "example/strong",
+   "example": true
+  },
+  {
+   "alias": "fast",
+   "provider": "Example",
+   "name": "Fast",
+   "version": "1",
+   "pi": "example/fast",
+   "example": true
+  }
+ ]
+}

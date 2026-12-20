@@ -20,7 +20,7 @@ Answer `STOP: <reason>` (agents) or ask (humans) before:
 
 ## Never
 
-- For agents: commit, push, merge, approve, close or request merge of a PR; run `gh`. Only `scripts/loop.sh` commits and talks to GitHub; only a human merges, after reading the diff.
+- For agents: commit, push, merge, approve, close or request merge of a PR; run `gh`. Only `scripts/loop.sh` commits; only the script and the planning skill `/planifier` talk to GitHub; agents never do; only a human merges, after reading the diff.
 - For everyone: push to `main`, `--force`, `--no-verify`, rewrite history, use `pull_request_target`.
 - Read or print secrets (`.env*`, keychain, Pi auth files, shell config). Put a proxy URL or a key in code, docs, issues or logs.
 - Read real data or point a test at it. ADAPT: where the synthetic fixtures live, and where real data stays (outside the repo, in `LOOP_GUARD_PATHS`).

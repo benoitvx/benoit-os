@@ -36,5 +36,6 @@ title: "feat: "
 <!-- Issues that must be merged first, and decisions of the decisions issue this relies on. -->
 
 **Loop:** dev `default`, security review: yes
-<!-- dev <alias>: MODEL_DEV_<ALIAS> in scripts/loop-models.env (`default` = MODEL_DEV).
-     security review: no only for changes with no security surface (docs, copy). -->
+<!-- Canonical form (after the bold label): dev `<alias>`, review `<alias>`, review rounds <n>, security review: yes
+     Every key is optional. security review: no only for changes with no security surface
+     (docs, copy). Details: docs/loop.md. -->
