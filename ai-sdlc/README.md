@@ -39,14 +39,17 @@ issue #n ──> scripts/loop.sh n
 |---|---|
 | `scripts/loop.sh` | The loop. Only it talks to GitHub and commits. `ADAPT` block at the top. |
 | `scripts/loop-models.env` | Model per role, optional fallback per role. To fill. |
+| `scripts/loop-models.json`, `scripts/loop_models.py` | Model table (aliases with provider, name, version, Pi id) and its checker. Example entries: to replace. |
 | `scripts/extract_pi_{text,error,usage}.py` | Read Pi's JSON stream: final message, failure cause, tokens summed over every turn. |
 | `scripts/render_prompt.py`, `scripts/extract_claude.py` | Claude runner: expand a `.pi/prompts/<role>.md` template (`$1`, `${2:-1}`), and read the JSON result of `claude -p` (final message, failure cause, tokens). |
 | `scripts/dependents.py` | Tickets that depend on the current one, from the pilot checklist. |
-| `.pi/prompts/*.md` | One prompt per role: plan, plan-review, dev (also fixes), review, review-security, QA. |
+| `docs/loop.md` | Contracts of a run: `.loop/<n>/state.json`, `loop.log`, `synthese.md`, the `**Loop:**` line, the model table. |
+| `skills/planifier`, `skills/debrief` | Claude Code skills for the session that pilots the loop: `/planifier <n>` writes the plan and the Loop line into the issue and adds the label `prêt`; `/debrief <n>` reads a finished run (read only). Link them into `.claude/skills/`. |
+| `.pi/prompts/*.md` | One prompt per role: plan, plan-review, dev (also fixes), review, review-security, QA, and the end-of-run synthesis. |
 | `.pi/extensions/guard.ts` | Refuses risky tool calls inside Pi. A safety net, not a boundary. |
 | `.pi/settings.json` | Retries at agent level only. |
 | `.githooks/pre-push` | No push to `main`, no workflow change by accident, gitleaks fail-closed. |
-| `tests/guard.test.ts`, `tests/loop_test.sh` | `node --test tests/guard.test.ts`, `bash tests/loop_test.sh` (verdict and resume). |
+| `tests/guard.test.ts`, `tests/loop_test.sh`, `tests/loop_models_test.sh` | `node --test tests/guard.test.ts`, `bash tests/loop_test.sh` (verdict, resume, state, journal, synthesis, Loop line cases in `tests/loop_line_cases.tsv`), `bash tests/loop_models_test.sh` (model table). |
 | `.github/ISSUE_TEMPLATE/ticket.md` | Ticket shape the loop expects: criteria, QA steps, `**Loop:**` line. |
 | `issues/{pilot,decisions,tests}.md` | Bodies of issues #1, #2 and #3. |
 | `AGENTS.snippet.md` | Rules to paste into the project's `AGENTS.md`. |

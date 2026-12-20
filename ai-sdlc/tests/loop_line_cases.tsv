@@ -1,0 +1,33 @@
+line	dev	review	rounds	security
+**Loop:** dev `default`, security review: yes	default			yes
+**Loop:** dev `default`, security review: no	default			no
+**Loop:** dev `fast`, security review: yes	fast			yes
+**Loop:**				
+No loop line here, only prose with Loop: dev fast				
+**Loop:** Dev `Fast`, Security Review: NO	fast			no
+**Loop:** security review: no, dev `fast`	fast			no
+**Loop:**   dev   `fast` ,  security review :  no	fast			no
+**Loop:** dev `fast`, security review: no <!-- docs only -->	fast			no
+**Loop:** dev `fast`, colour blue	fast			yes
+**Loop:** dev `fast`, review `slow`, review rounds 3, security review: no	fast	slow	3	no
+**Loop:** review rounds 3			3	
+**Loop:** security review: nO				no
+**Loop:** dev fast	fast			yes
+**Loop:** dev `fast`	fast			yes
+**Loop:** dev `bad_alias!`	!			
+**Loop:** dev `$(touch x)`	!			
+**Loop:** dev `été`	!			
+**Loop:** review rounds 1			1	
+**Loop:** Review Rounds: 2, dev fast	fast		2	
+**Loop:** review rounds 0	!			
+**Loop:** review rounds 5	!			
+**Loop:** review rounds x	!			
+**Loop:** review rounds	!			
+**Loop:** review `fast`		fast		
+**Loop:** review `default`, dev fast	fast			
+**Loop:** Review Fast, review rounds 2		fast	2	
+**Loop:** review rounds 3, security review: no			3	no
+**Loop:** review `bad_alias!`	!			
+**Loop:** review `$(touch x)`	!			
+**Loop:** dev `default`, review `default`, review rounds 4, security review: yes	default		4	yes
+**Loop:** dev `opus`, review `sonnet`, review rounds 2, security review: no	opus	sonnet	2	no
